@@ -62,8 +62,8 @@ pub fn from_parametric(clip: &Clip) -> Result<HapticData, FromParametricError> {
         .map_err(FromParametricError::ValidationError)
 }
 
-/// Threshold for merging transients with amplitude points (1ms in seconds)
-const TIME_MERGE_THRESHOLD: f32 = 0.001;
+/// Threshold for merging transients with amplitude points
+const TIME_MERGE_THRESHOLD: Duration = Duration::from_millis(1);
 
 fn build_amplitude_breakpoints(
     clip: &Clip,
@@ -78,6 +78,9 @@ fn build_amplitude_breakpoints(
             emphasis: None,
         })
         .collect();
+    // Exact times of the breakpoints, used for searching and merging so that the 1ms threshold
+    // isn't subject to f32 rounding. Kept in sync with `breakpoints`.
+    let mut times: Vec<Duration> = clip.amplitude_points.iter().map(|p| p.time).collect();
 
     // Convert all transients. Either add them to existing breakpoints, or create new breakpoints
     // if no breakpoint exists at the transient time.
@@ -88,33 +91,47 @@ fn build_amplitude_breakpoints(
             frequency: transient.frequency,
         };
 
-        // Find index of the first breakpoint at or after the transient time
-        let insert_pos = breakpoints
-            .iter()
-            .position(|bp| bp.time >= transient_time - TIME_MERGE_THRESHOLD)
-            .ok_or(FromParametricError::TransientAfterLastAmplitudePoint { transient_time })?;
+        // Index of the first breakpoint at or after the transient time
+        let insert_pos = times.partition_point(|&t| t < transient.time);
 
-        // Merge with existing breakpoint
-        if (breakpoints[insert_pos].time - transient_time).abs() <= TIME_MERGE_THRESHOLD {
-            breakpoints[insert_pos].emphasis = Some(emphasis);
+        // Merge with the nearest breakpoint within the threshold, if any
+        let prev_distance = insert_pos
+            .checked_sub(1)
+            .map(|i| (i, transient.time - times[i]));
+        let next_distance = times
+            .get(insert_pos)
+            .map(|&t| (insert_pos, t - transient.time));
+        let nearest = [prev_distance, next_distance]
+            .into_iter()
+            .flatten()
+            .filter(|&(_, distance)| distance <= TIME_MERGE_THRESHOLD)
+            .min_by_key(|&(_, distance)| distance);
+        if let Some((index, _)) = nearest {
+            breakpoints[index].emphasis = Some(emphasis);
+            continue;
         }
-        // Add new breakpoint, interpolating the amplitude value from the breakpoints around it
-        else {
-            let interpolated_amplitude = if insert_pos == 0 {
-                breakpoints[0].amplitude
-            } else {
-                let prev = &breakpoints[insert_pos - 1];
-                let next = &breakpoints[insert_pos];
-                interpolate_breakpoints(prev, next, transient_time).amplitude
-            };
 
-            let new_bp = v1::AmplitudeBreakpoint {
+        // Add new breakpoint, interpolating the amplitude value from the breakpoints around it
+        if insert_pos == times.len() {
+            return Err(FromParametricError::TransientAfterLastAmplitudePoint { transient_time });
+        }
+        let interpolated_amplitude = if insert_pos == 0 {
+            breakpoints[0].amplitude
+        } else {
+            let prev = &breakpoints[insert_pos - 1];
+            let next = &breakpoints[insert_pos];
+            interpolate_breakpoints(prev, next, transient_time).amplitude
+        };
+
+        breakpoints.insert(
+            insert_pos,
+            v1::AmplitudeBreakpoint {
                 time: transient_time,
                 amplitude: interpolated_amplitude,
                 emphasis: Some(emphasis),
-            };
-            breakpoints.insert(insert_pos, new_bp);
-        }
+            },
+        );
+        times.insert(insert_pos, transient.time);
     }
 
     Ok(breakpoints)
@@ -392,6 +409,86 @@ mod tests {
             result,
             Err(FromParametricError::TransientAfterLastAmplitudePoint { .. })
         ));
+    }
+
+    #[test]
+    fn transient_slightly_past_last_amplitude_point_merges() {
+        let clip = Clip {
+            amplitude_points: vec![point(0.0, 0.2), point(1.0, 0.3)],
+            frequency_points: vec![],
+            transients: vec![transient(1.0005, 0.8, 0.6)],
+        };
+
+        let result = from_parametric(&clip).expect("transient within 1ms of last point merges");
+
+        let amplitude = &result.signals.continuous.envelopes.amplitude;
+        assert_eq!(amplitude.len(), 2);
+        assert!(amplitude[1].emphasis.is_some());
+    }
+
+    #[test]
+    fn transient_more_than_1ms_past_last_amplitude_point_returns_error() {
+        let clip = Clip {
+            amplitude_points: vec![point(0.0, 0.2), point(1.0, 0.3)],
+            frequency_points: vec![],
+            transients: vec![transient(1.002, 0.8, 0.6)],
+        };
+
+        assert!(matches!(
+            from_parametric(&clip),
+            Err(FromParametricError::TransientAfterLastAmplitudePoint { .. })
+        ));
+    }
+
+    fn ms_point(ms: u64, value: f32) -> Point {
+        Point {
+            time: Duration::from_millis(ms),
+            value,
+        }
+    }
+
+    fn ms_transient(ms: u64) -> Transient {
+        Transient {
+            time: Duration::from_millis(ms),
+            amplitude: 0.8,
+            frequency: 0.6,
+        }
+    }
+
+    #[test]
+    fn transient_at_whole_ms_amplitude_points_merges_without_panic() {
+        let clip = Clip {
+            amplitude_points: (0..=10).map(|ms| ms_point(ms, 0.5)).collect(),
+            frequency_points: vec![],
+            transients: vec![ms_transient(6)],
+        };
+
+        let result = from_parametric(&clip).expect("clip should convert");
+
+        let amplitude = &result.signals.continuous.envelopes.amplitude;
+        assert_eq!(amplitude.len(), 11, "transient should merge, not insert");
+        assert!(amplitude.windows(2).all(|w| w[0].time <= w[1].time));
+        for (i, bp) in amplitude.iter().enumerate() {
+            assert_eq!(bp.emphasis.is_some(), i == 6, "emphasis on point {i}");
+        }
+    }
+
+    #[test]
+    fn transient_merges_into_exact_point_when_neighbour_is_1ms_earlier() {
+        for k in 1..1000u64 {
+            let clip = Clip {
+                amplitude_points: vec![ms_point(k - 1, 0.3), ms_point(k, 0.5)],
+                frequency_points: vec![],
+                transients: vec![ms_transient(k)],
+            };
+
+            let result = from_parametric(&clip).expect("clip should convert");
+
+            let amplitude = &result.signals.continuous.envelopes.amplitude;
+            assert_eq!(amplitude.len(), 2, "k={k}");
+            assert!(amplitude[0].emphasis.is_none(), "k={k}");
+            assert!(amplitude[1].emphasis.is_some(), "k={k}");
+        }
     }
 
     #[test]
